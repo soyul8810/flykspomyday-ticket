@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 const STEP = {
   INTRO: 'INTRO',
@@ -19,13 +19,16 @@ const standingZones = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'];
 const firstFloorZones = Array.from({ length: 22 }, (_, i) => String(i + 1));
 const secondFloorZones = Array.from({ length: 30 }, (_, i) => String(i + 23));
 
+// 연습용 기준값: 실제 사이트와 연결되지 않는 독립 시뮬레이터입니다.
 const STANDING_CAPACITY = 1000;
 const SEATING_SECTION_CAPACITY = 160;
 const TOTAL_SEATS = standingZones.length * STANDING_CAPACITY + (firstFloorZones.length + secondFloorZones.length) * SEATING_SECTION_CAPACITY;
-const QUEUE_PASS_LIMIT = TOTAL_SEATS;
+// 지옥맛 컷: 총 좌석 수보다 더 빡세게 잡아, 실제 변수(동시접속/잔여/오픈구역)를 훈련용으로 반영합니다.
+const QUEUE_PASS_LIMIT = Math.floor(TOTAL_SEATS * 0.88);
+const OPEN_ACTIVATION_DELAY_MS = 520;
 
-const disabledZones = new Set(['CONSOLE']);
 const soldOutZones = new Set(['1F-3', '1F-8', '1F-14', '1F-19', '2F-24', '2F-29', '2F-35', '2F-41', '2F-47', '2F-52']);
+const disabledZones = new Set(['CONSOLE']);
 
 function polarToCartesian(cx, cy, r, angleDeg) {
   const angleRad = ((angleDeg - 90) * Math.PI) / 180;
@@ -48,7 +51,7 @@ function ringSectorPath(cx, cy, innerR, outerR, startAngle, endAngle) {
   ].join(' ');
 }
 
-function makeCaptcha(length = 6) {
+function makeCaptcha(length = 7) {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   return Array.from({ length }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
 }
@@ -73,27 +76,31 @@ function formatSeconds(ms) {
 }
 
 function makeQueueNumber(reactionTime) {
+  // 지옥맛 훈련용 대기열 모델: 200ms를 넘으면 위험권, 300ms대는 탈락 가능성이 크게 올라갑니다.
   const ms = Math.round(reactionTime ?? 999);
   let min = 1;
   let max = 68000;
 
-  if (ms <= 140) {
+  if (ms <= 100) {
     min = 1;
-    max = 1800;
-  } else if (ms <= 230) {
-    min = 1200;
-    max = 6500;
-  } else if (ms <= 340) {
-    min = 5000;
-    max = 14000;
-  } else if (ms <= 470) {
-    min = 12000;
-    max = 24000;
-  } else if (ms <= 700) {
-    min = 22000;
-    max = 42000;
+    max = 450;
+  } else if (ms <= 150) {
+    min = 400;
+    max = 2200;
+  } else if (ms <= 210) {
+    min = 1800;
+    max = 7800;
+  } else if (ms <= 280) {
+    min = 6500;
+    max = 15000;
+  } else if (ms <= 380) {
+    min = 12500;
+    max = 28000;
+  } else if (ms <= 550) {
+    min = 24000;
+    max = 48000;
   } else {
-    min = 36000;
+    min = 42000;
     max = 68000;
   }
 
@@ -116,55 +123,50 @@ function getSectionCapacity(sectionId) {
 }
 
 function getQueueSoldOutRate(queueNumber, sectionId) {
+  // 토롯코가 없다고 가정한 훈련용 버전: 스탠딩 → 1층 → 2층 순으로 더 빠르게 마릅니다.
   const q = Math.max(1, queueNumber || 1);
   const progress = Math.min(q / QUEUE_PASS_LIMIT, 1);
   const tier = getSectionTier(sectionId);
 
-  let start = 0.18;
-  let end = 0.94;
-  let curve = 1.15;
+  let start = 0.42;
+  let end = 0.985;
+  let curve = 0.72;
 
-  if (tier === '1F') {
-    start = 0.34;
-    end = 0.98;
-    curve = 0.78;
+  if (tier === 'STANDING') {
+    start = 0.72;
+    end = 0.999;
+    curve = 0.34;
+  } else if (tier === '1F') {
+    start = 0.56;
+    end = 0.995;
+    curve = 0.52;
   } else if (tier === '2F') {
-    start = 0.26;
-    end = 0.96;
-    curve = 0.95;
-  } else if (tier === 'STANDING') {
-    start = 0.16;
-    end = 0.92;
-    curve = 1.22;
+    start = 0.40;
+    end = 0.982;
+    curve = 0.78;
   }
 
   let base = start + (end - start) * Math.pow(progress, curve);
 
-  if (['S1', 'S3', 'S6', '1F-1', '1F-2', '1F-21', '1F-22', '2F-23', '2F-24', '2F-51', '2F-52'].includes(sectionId)) {
-    base += 0.035;
-  }
+  if (['S1', 'S3', 'S4', 'S6'].includes(sectionId)) base += 0.075;
+  if (['1F-1', '1F-2', '1F-21', '1F-22', '2F-23', '2F-24', '2F-51', '2F-52'].includes(sectionId)) base += 0.045;
 
-  return Math.max(0.08, Math.min(base, 0.985));
+  return Math.max(0.28, Math.min(base, 0.999));
 }
 
 function getTrainingScore({ reactionTime, queueNumber, leeSunCount, seatSelectionTime }) {
   let score = 100;
-
   if (reactionTime > 180) score -= 8;
   if (reactionTime > 260) score -= 10;
   if (reactionTime > 380) score -= 12;
-
   if (queueNumber > 5000) score -= 8;
   if (queueNumber > 9000) score -= 12;
   if (queueNumber > 12000) score -= 10;
-
   score -= Math.min(leeSunCount * 4, 20);
-
   if (seatSelectionTime > 8000) score -= 8;
   if (seatSelectionTime > 13000) score -= 10;
 
   score = Math.max(0, Math.min(100, Math.round(score)));
-
   if (score >= 92) return { score, grade: 'S', message: '손가락 컨디션 미쳤다' };
   if (score >= 82) return { score, grade: 'A', message: '실전 투입 가능권' };
   if (score >= 70) return { score, grade: 'B', message: '조금만 더 빨라지면 됨' };
@@ -203,7 +205,9 @@ function generateSeats(section, queueNumber) {
     return {
       id: `${section.id}-${n}`,
       label: isStanding ? `${n}` : `${row}${col}`,
-      detail: isStanding ? `${prefix}${n}번 / ${STANDING_CAPACITY}명 중 ${n}번` : `${section.detail} ${row}열 ${col}번 / ${SEATING_SECTION_CAPACITY}석 중 ${n}번`,
+      detail: isStanding
+        ? `${prefix}${n}번 / ${STANDING_CAPACITY}명 중 ${n}번`
+        : `${section.detail} ${row}열 ${col}번 / ${SEATING_SECTION_CAPACITY}석 중 ${n}번`,
       preTaken: isPreTaken,
     };
   });
@@ -259,7 +263,7 @@ function Layout({ children, reactionTime, clickCount, queueNumber, leeSunCount }
       <div className="app-container">
         <header className="top-header">
           <div>
-            <p className="pill">♪ MY DAY NIGHT · KSPO DOME 360°</p>
+            <p className="pill">🎸 MY DAY NIGHT · KSPO DOME 360°</p>
             <h1>Welcome to the 피켓팅 Show</h1>
             <p className="subcopy">손 떨림, 심장 박동, 이선좌까지 전부 예행연습</p>
           </div>
@@ -278,57 +282,53 @@ function Layout({ children, reactionTime, clickCount, queueNumber, leeSunCount }
 
 function Intro({ onStart, bestRecord }) {
   return (
-    <section className="grid two intro-section fade-in">
+    <section className="grid two fade-in">
       <div className="panel hero-panel">
         <p className="pill purple">가상 공연 · 공식 이미지 없이 청량 밴드 무드만 · 연습 전용</p>
         <h2>오늘도 한 페이지<br />피켓팅으로 남겨보자</h2>
         <p className="lead">
-          공식 로고나 이미지는 쓰지 않고, 푸른 밤 공연장과 밴드 사운드가 떠오르는 무드로 만든 연습장이야.
-          오픈 버튼을 누르고, 대기열을 견디고, 보안문자를 뚫고, 눈밭 속 하늘색 포도알을 잡아보자.
+          공식 로고나 이미지는 쓰지 않고, 푸른 밤 공연장과 밴드 사운드가 떠오르는 무드로 만든 연습장이야. 오픈 버튼을 누르고, 대기열을 견디고, 보안문자를 뚫고, 스탠딩부터 순식간에 하얘지는 눈밭 속 하늘색 포도알을 잡아보자. 이번 버전은 거의 손가락 서바이벌이다.
         </p>
         <div className="features">
-          <MiniFeature icon="⏱" title="5초 전 정적" body="숨 참고 0초만 기다리기" />
+          <MiniFeature icon="⏱️" title="5초 전 정적" body="숨 참고 0초만 기다리기" />
           <MiniFeature icon="🔐" title="보안문자 스테이지" body="오타 나면 바로 Sweet Chaos" />
-          <MiniFeature icon="⚡" title="이선좌 리듬게임" body="뜨면 바로 다음 포도알" />
+          <MiniFeature icon="⚡" title="지옥맛 스탠딩" body="망설이면 바로 백지" />
         </div>
         <div className="actions">
           <button className="primary-btn" onClick={onStart}>입장 준비 완료</button>
           {bestRecord && <p className="best-copy">현재 최고 기록: <strong>{formatMs(bestRecord.bestReaction)}</strong></p>}
         </div>
       </div>
-
       <div className="panel side-panel">
         <h3>오늘의 세트리스트</h3>
         <SettingRow label="Track 1" value="오픈 버튼 앞에서 심장 예열" />
         <SettingRow label="Track 2" value="0초 클릭 · 반응속도 기록" />
         <SettingRow label="Track 3" value="보안문자 오타 없이 통과" />
         <SettingRow label="Track 4" value="KSPO 360° 구역 진입" />
-        <SettingRow label="Encore" value="눈밭 속 이선좌 탈출" />
-        <div className="warning-note">
-          여긴 매크로 없는 손가락 체육관. 자동 클릭, 자동 좌석 선택, 캡차·대기열 우회, 로그인/결제 자동화 없이 직접 누르고 직접 입력하는 연습만 가능해.
-        </div>
+        <SettingRow label="Encore" value="초고속 눈밭 속 이선좌 탈출" />
+        <div className="warning-note">여긴 매크로 없는 손가락 체육관. 자동 클릭, 자동 좌석 선택, 캡차·대기열 우회, 로그인/결제 자동화 없이 직접 누르고 직접 입력하는 연습만 가능해.</div>
       </div>
     </section>
   );
 }
 
 function BookingGate({ countdown, canClick, onBook, clickCount, reactionTime }) {
+  const isArming = countdown <= 0 && !canClick;
+
   return (
     <section className="panel centered fade-in">
       <p className="pill">OPENING COUNTDOWN</p>
       <h2>0초가 뜨면 망설임 없이 클릭</h2>
-      <p className="lead narrow">
-        카운트는 버튼 안에서 흐르고, 0초가 되는 순간 버튼이 열려. 손가락은 준비, 마음은 침착, 클릭은 한 번에.
-      </p>
+      <p className="lead narrow">카운트는 버튼 안에서 흐르고, 0까지 센 뒤 아주 짧은 텀이 지나야 버튼이 열려. 손가락은 준비, 마음은 침착, 클릭은 한 번에.</p>
       <div className="booking-box">
         <div className="grid two compact">
           <StatCard icon="👆" label="클릭 횟수" value={`${clickCount}회`} />
-          <StatCard icon="⏱" label="반응속도" value={formatMs(reactionTime)} />
+          <StatCard icon="⏱️" label="반응속도" value={formatMs(reactionTime)} />
         </div>
         <button className={`booking-button ${canClick ? 'open' : 'locked'}`} onClick={onBook} disabled={!canClick}>
-          {canClick ? '지금 예매하기' : `OPEN ${countdown}`}
+          {canClick ? '지금 예매하기' : isArming ? 'OPEN 0 · 대기' : `OPEN ${countdown}`}
         </button>
-        <p className="hint">5 → 4 → 3 → 2 → 1 → 0. 너무 빨라도, 너무 늦어도 손해. 리듬 타듯 눌러봐.</p>
+        <p className="hint">5 → 4 → 3 → 2 → 1 → 0, 그리고 아주 짧은 정적. 버튼 색이 바뀌는 순간 눌러봐.</p>
       </div>
     </section>
   );
@@ -336,21 +336,22 @@ function BookingGate({ countdown, canClick, onBook, clickCount, reactionTime }) 
 
 function QueueCheck({ queueNumber, reactionTime, onRestart }) {
   const canProceed = queueCanProceed(queueNumber);
+
   return (
     <section className={`panel centered fade-in ${canProceed ? '' : 'danger-panel'}`}>
       <div className={`big-status ${canProceed ? 'pass' : 'fail'}`}>{canProceed ? '✓' : '!'}</div>
       <p className="pill">QUEUE CHECK</p>
       <h2 className="queue-number">{queueNumber?.toLocaleString()}번</h2>
-      <p className="lead narrow">반응속도 {formatMs(reactionTime)} · 총 좌석 수 {TOTAL_SEATS.toLocaleString()}석 기준</p>
+      <p className="lead narrow">반응속도 {formatMs(reactionTime)} · 총 좌석 수 {TOTAL_SEATS.toLocaleString()}석 · 헬모드 컷 {QUEUE_PASS_LIMIT.toLocaleString()}번 기준</p>
       {canProceed ? (
         <div className="success-box">
-          <h3>입장권 근처까지 왔어</h3>
+          <strong>입장권 근처까지 왔어</strong>
           <p>아직 끝난 거 아님. 이제 보안문자 스테이지로 넘어간다.</p>
-          <p className="loading">이동 중…</p>
+          <p className="loading">이동 중...</p>
         </div>
       ) : (
         <div className="fail-box">
-          <h3>오늘의 한 페이지는 여기까지</h3>
+          <strong>오늘의 한 페이지는 여기까지</strong>
           <p>좌석 수를 훌쩍 넘긴 대기열은 실전처럼 다음 단계로 보내지 않아. 다시 손가락 예열하고 재도전!</p>
           <button className="danger-btn" onClick={onRestart}>다시 도전하기</button>
         </div>
@@ -371,11 +372,15 @@ function CaptchaStep({ captcha, input, setInput, error }) {
       <div className="captcha-card">{captcha}</div>
       <input
         autoFocus
-        className="captcha-input"
         value={input}
         maxLength={captcha.length}
         onChange={(e) => setInput(e.target.value.toUpperCase())}
         placeholder="대문자로 빠르게 입력"
+        className="captcha-input"
+        inputMode="text"
+        autoCapitalize="characters"
+        autoCorrect="off"
+        spellCheck="false"
       />
       <div className="captcha-message">
         {isComplete && isCorrect && <span className="success-text">통과! 좌석맵으로 뛰어가는 중</span>}
@@ -398,8 +403,7 @@ function SeatingMap({ activeSection, onSectionSelect, hoveredZone, setHoveredZon
       return {
         id: label,
         label,
-        type: 'FLOOR / STANDING ZONE',
-        detail: `${label} 스탠딩 · 예상 인원 ${STANDING_CAPACITY.toLocaleString()}명`,
+        detail: `${label} 스탠딩 · 예상 인원 약 1000명`,
         path: ringSectorPath(cx, cy, 68, 138, start, end),
         textAngle: start + (end - start) / 2,
         textRadius: 104,
@@ -418,8 +422,7 @@ function SeatingMap({ activeSection, onSectionSelect, hoveredZone, setHoveredZon
       return {
         id: `1F-${label}`,
         label,
-        type: '1F / SEATING ZONE',
-        detail: `1F ${label}구역 · ${SEATING_SECTION_CAPACITY}석`,
+        detail: `1F ${label}구역`,
         path: ringSectorPath(cx, cy, 158, 207, start, end),
         textAngle: start + (end - start) / 2,
         textRadius: 184,
@@ -438,8 +441,7 @@ function SeatingMap({ activeSection, onSectionSelect, hoveredZone, setHoveredZon
       return {
         id: `2F-${label}`,
         label,
-        type: '2F / SEATING ZONE',
-        detail: `2F ${label}구역 · ${SEATING_SECTION_CAPACITY}석`,
+        detail: `2F ${label}구역`,
         path: ringSectorPath(cx, cy, 222, 275, start, end),
         textAngle: start + (end - start) / 2,
         textRadius: 250,
@@ -450,7 +452,6 @@ function SeatingMap({ activeSection, onSectionSelect, hoveredZone, setHoveredZon
   const consoleZone = {
     id: 'CONSOLE',
     label: 'CONSOLE',
-    type: 'CONSOLE',
     detail: '콘솔 구역 · 선택 불가',
     path: ringSectorPath(cx, cy, 222, 275, -36, 36),
     textAngle: 0,
@@ -466,7 +467,6 @@ function SeatingMap({ activeSection, onSectionSelect, hoveredZone, setHoveredZon
     const selected = activeSection?.id === zone.id;
     const textPoint = polarToCartesian(cx, cy, zone.textRadius, zone.textAngle);
     const clickable = status === STATUS.AVAILABLE;
-
     return (
       <g
         key={zone.id}
@@ -484,7 +484,7 @@ function SeatingMap({ activeSection, onSectionSelect, hoveredZone, setHoveredZon
   };
 
   return (
-    <div className="map-panel">
+    <div className="map-panel fade-in">
       <svg viewBox="0 0 600 600" className="seat-map">
         <circle cx={cx} cy={cy} r="292" className="map-bg" />
         {second.map(renderZone)}
@@ -492,8 +492,8 @@ function SeatingMap({ activeSection, onSectionSelect, hoveredZone, setHoveredZon
         {first.map(renderZone)}
         {standing.map(renderZone)}
         <circle cx={cx} cy={cy} r="50" className="stage-circle" />
-        <text x={cx} y={cy - 3} textAnchor="middle" dominantBaseline="middle" className="stage-text">STAGE</text>
-        <text x={cx} y={29} textAnchor="middle" className="map-title">KSPO DOME 360° MAP</text>
+        <text x={cx} y={cy} textAnchor="middle" dominantBaseline="middle" className="stage-text">STAGE</text>
+        <text x={cx} y="30" textAnchor="middle" className="map-title">KSPO DOME 360° MAP</text>
       </svg>
       <div className="legend-grid">
         <LegendItem color="sky" label="살아있는 포도알" />
@@ -541,11 +541,9 @@ function SeatGrapes({ section, queueNumber, selectedSeat, takenSeatIds, onSeatCl
           {seats.map((seat) => {
             const isTaken = seat.preTaken || takenSeatIds.has(seat.id);
             const isSelected = selectedSeat?.id === seat.id;
-
             if (isTaken) {
               return <span key={seat.id} title={`${seat.detail} · 이미 예매됨`} className="dead-seat" aria-label={`${seat.detail} 이미 예매됨`} />;
             }
-
             return (
               <button
                 key={seat.id}
@@ -565,7 +563,6 @@ function SeatGrapes({ section, queueNumber, selectedSeat, takenSeatIds, onSeatCl
 
 function LeeSunModal({ alert, onClose }) {
   if (!alert) return null;
-
   return (
     <div className="modal-backdrop">
       <div className="modal-card pop-in">
@@ -581,10 +578,11 @@ function LeeSunModal({ alert, onClose }) {
 
 function SeatSelection({ activeSection, setActiveSection, selectedSeat, setSelectedSeat, takenSeatIds, setTakenSeatIds, onFinish, leeSunCount, setLeeSunCount, queueNumber, seatStartedAt }) {
   const [hoveredZone, setHoveredZone] = useState(null);
-  const [message, setMessage] = useState('구역 찍고, 살아있는 포도알을 찾아봐.');
+  const [message, setMessage] = useState('구역부터 골라줘. 들어가면 그 구역 포도알만 바로 열린다!');
   const [messageType, setMessageType] = useState('info');
   const [leeSunAlert, setLeeSunAlert] = useState(null);
   const [now, setNow] = useState(() => performance.now());
+  const topRef = useRef(null);
   const elapsedSeatTime = seatStartedAt ? now - seatStartedAt : null;
 
   useEffect(() => {
@@ -595,26 +593,35 @@ function SeatSelection({ activeSection, setActiveSection, selectedSeat, setSelec
   const handleSectionSelect = (zone) => {
     setActiveSection(zone);
     setSelectedSeat(null);
-    setMessage(`${zone.detail} 입장! 눈밭이 많을수록 손이 빨라야 살아남아. 하늘색 포도알만 노려봐.`);
+    setTakenSeatIds(new Set());
+    setMessage(`${zone.detail} 입장! 이제 이 구역 포도알만 보고 잡으면 돼.`);
     setMessageType('info');
+    setTimeout(() => topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0);
+  };
+
+  const resetSection = () => {
+    setActiveSection(null);
+    setSelectedSeat(null);
+    setTakenSeatIds(new Set());
+    setMessage('구역부터 골라줘. 들어가면 그 구역 포도알만 바로 열린다!');
+    setMessageType('info');
+    setTimeout(() => topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0);
   };
 
   useEffect(() => {
-    if (!activeSection || selectedSeat) return undefined;
+    if (!activeSection || selectedSeat) return;
     const timer = setInterval(() => {
       const seats = generateSeats(activeSection, queueNumber).filter((seat) => !seat.preTaken);
       const available = seats.filter((seat) => !takenSeatIds.has(seat.id));
       if (available.length <= 3) return;
-
-      const stealCount = queueNumber > 12000 ? 3 : queueNumber > 9000 ? 2 : 1;
+      const stealCount = queueNumber > 12000 ? 14 : queueNumber > 9000 ? 10 : queueNumber > 6000 ? 7 : 4;
       const nextTaken = [];
       for (let i = 0; i < stealCount; i += 1) {
         const picked = available[Math.floor(Math.random() * available.length)];
         if (picked) nextTaken.push(picked.id);
       }
       if (nextTaken.length) setTakenSeatIds((prev) => new Set([...prev, ...nextTaken]));
-    }, queueNumber > 9000 ? 900 : 1300);
-
+    }, queueNumber > 12000 ? 320 : queueNumber > 9000 ? 450 : queueNumber > 6000 ? 620 : 780);
     return () => clearInterval(timer);
   }, [activeSection, queueNumber, selectedSeat, takenSeatIds, setTakenSeatIds]);
 
@@ -627,7 +634,9 @@ function SeatSelection({ activeSection, setActiveSection, selectedSeat, setSelec
       return;
     }
 
-    const raceChance = Math.min(0.78, (activeSection?.id.startsWith('S') ? 0.34 : 0.26) + (queueNumber / QUEUE_PASS_LIMIT) * 0.32);
+    const tier = getSectionTier(activeSection?.id);
+    const baseRaceChance = tier === 'STANDING' ? 0.72 : tier === '1F' ? 0.56 : 0.46;
+    const raceChance = Math.min(0.975, baseRaceChance + (queueNumber / QUEUE_PASS_LIMIT) * 0.36);
     if (Math.random() < raceChance) {
       setTakenSeatIds((prev) => new Set([...prev, seat.id]));
       setLeeSunCount((prev) => prev + 1);
@@ -638,40 +647,50 @@ function SeatSelection({ activeSection, setActiveSection, selectedSeat, setSelec
     }
 
     setSelectedSeat(seat);
-    setMessage(`${seat.detail} 잡았다! 이제 결과 확인하러 가자.`);
+    setMessage(`${seat.detail} 잡았다! 결제 직전 성공창으로 바로 이동!`);
     setMessageType('success');
+    setTimeout(() => onFinish(seat), 450);
   };
 
-  return (
-    <section className="fade-in">
-      <div className="seat-header panel">
-        <div>
-          <p className="pill">GRAPE BATTLE</p>
-          <h2>눈밭 사이 살아있는 포도알을 찾아라</h2>
-          <p>뒤 번호일수록 세상은 하얗고, 이선좌는 빠르다. 하늘색 포도알 보이면 일단 눌러!</p>
+  if (!activeSection) {
+    return (
+      <section ref={topRef} className="grid fade-in">
+        <div className="panel seat-intro-panel">
+          <p className="pill">ZONE SELECT</p>
+          <h2>먼저 들어갈 구역을 찍어줘</h2>
+          <p className="lead">구역을 누르면 바로 해당 구역 포도알 화면으로 넘어가. 폰에서는 이 방식이 제일 덜 답답해.</p>
         </div>
-        <button className="primary-btn" onClick={onFinish} disabled={!selectedSeat}>내 기록 보기</button>
-      </div>
-      <div className="grid seat-grid-layout">
         <SeatingMap activeSection={activeSection} onSectionSelect={handleSectionSelect} hoveredZone={hoveredZone} setHoveredZone={setHoveredZone} />
-        <div className="seat-side">
-          <div className={`message-card ${messageType}`}>
-            <strong>현재 상황</strong>
-            <p>{message}</p>
-            <small>이선좌 {leeSunCount}회 · 좌석 탐색 {formatSeconds(elapsedSeatTime)} · 빼앗긴 포도알은 바로 눈밭으로 변함</small>
-          </div>
-          <SeatGrapes section={activeSection} queueNumber={queueNumber} selectedSeat={selectedSeat} takenSeatIds={takenSeatIds} onSeatClick={handleSeatClick} />
+      </section>
+    );
+  }
+
+  return (
+    <section ref={topRef} className="grid fade-in section-seat-only">
+      <div className="seat-sticky-card">
+        <div>
+          <p className="pill compact">GRAPE BATTLE · {activeSection.label}</p>
+          <h2>{activeSection.detail} 포도알만 표시 중</h2>
+          <p>성공 포도알을 누르면 바로 성공창으로 넘어가. 지옥맛은 고민하는 동안 포도알이 훨씬 빨리 사라진다.</p>
         </div>
+        <button className="ghost-btn" onClick={resetSection}>구역 다시 고르기</button>
       </div>
+
+      <div className={`message-card ${messageType}`}>
+        <strong>현재 상황</strong>
+        <p>{message}</p>
+        <small>이선좌 {leeSunCount}회 · 좌석 탐색 {formatSeconds(elapsedSeatTime)} · 포도알은 초고속으로 눈밭이 됨</small>
+      </div>
+
+      <SeatGrapes section={activeSection} queueNumber={queueNumber} selectedSeat={selectedSeat} takenSeatIds={takenSeatIds} onSeatClick={handleSeatClick} />
       <LeeSunModal alert={leeSunAlert} onClose={() => setLeeSunAlert(null)} />
     </section>
   );
 }
 
-function Result({ reactionTime, clickCount, queueNumber, activeSection, selectedSeat, bestRecord, captchaSuccess, leeSunCount, seatSelectionTime, onRestart }) {
+function Result({ reactionTime, clickCount, queueNumber, activeSection, selectedSeat, bestRecord, leeSunCount, seatSelectionTime, onRestart }) {
   const [copied, setCopied] = useState(false);
   const training = getTrainingScore({ reactionTime, queueNumber, leeSunCount, seatSelectionTime });
-
   const resultText = `Welcome to the 피켓팅 Show 결과\n등급: ${training.grade} (${training.score}점)\n반응속도: ${formatMs(reactionTime)}\n대기열: ${queueNumber?.toLocaleString()}번\n이선좌: ${leeSunCount}회\n좌석 탐색: ${formatSeconds(seatSelectionTime)}\n잡은 자리: ${activeSection?.label} / ${selectedSeat?.detail}`;
 
   const copyResult = async () => {
@@ -685,19 +704,16 @@ function Result({ reactionTime, clickCount, queueNumber, activeSection, selected
   };
 
   const shareResult = async () => {
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: 'Welcome to the 피켓팅 Show', text: resultText });
-      } catch {
-        // user cancelled share sheet
-      }
-    } else {
-      copyResult();
+    if (!navigator.share) return copyResult();
+    try {
+      await navigator.share({ title: 'Welcome to the 피켓팅 Show', text: resultText });
+    } catch {
+      // 사용자가 공유를 취소한 경우 조용히 무시합니다.
     }
   };
 
   return (
-    <section className="fade-in">
+    <section className="grid fade-in">
       <div className="panel result-hero">
         <div>
           <p className="pill">ENCORE CLEAR</p>
@@ -713,10 +729,10 @@ function Result({ reactionTime, clickCount, queueNumber, activeSection, selected
 
       <div className="result-stats">
         <StatCard icon="✨" label="훈련 등급" value={`${training.grade} · ${training.score}점`} helper={training.message} />
-        <StatCard icon="⏱" label="반응속도" value={formatMs(reactionTime)} helper={bestRecord?.bestReaction === reactionTime ? '현재 최고 기록' : '이번 기록'} />
+        <StatCard icon="⏱️" label="반응속도" value={formatMs(reactionTime)} helper={bestRecord?.bestReaction === reactionTime ? '현재 최고 기록' : '이번 기록'} />
         <StatCard icon="👆" label="클릭 횟수" value={`${clickCount}회`} />
         <StatCard icon="👥" label="대기열 번호" value={`${queueNumber.toLocaleString()}번`} />
-        <StatCard icon="⚠" label="이선좌" value={`${leeSunCount}회`} />
+        <StatCard icon="⚠️" label="이선좌" value={`${leeSunCount}회`} />
         <StatCard icon="🔐" label="좌석 탐색" value={formatSeconds(seatSelectionTime)} />
       </div>
 
@@ -733,7 +749,7 @@ function Result({ reactionTime, clickCount, queueNumber, activeSection, selected
         </div>
         <div>
           <p>최고 기록</p>
-          <strong>🏆 {formatMs(bestRecord?.bestReaction)}</strong>
+          <strong>{formatMs(bestRecord?.bestReaction)}</strong>
           <span>이 기기 안에 저장됨</span>
         </div>
       </div>
@@ -762,59 +778,57 @@ export default function App() {
   const [bestRecord, setBestRecord] = useState(null);
 
   useEffect(() => {
-    const saved = localStorage.getItem('kspo-ticket-practice-best-v1');
+    const saved = localStorage.getItem('kspo-ticket-practice-best-mobile-v1');
     if (saved) {
       try {
         setBestRecord(JSON.parse(saved));
       } catch {
-        localStorage.removeItem('kspo-ticket-practice-best-v1');
+        localStorage.removeItem('kspo-ticket-practice-best-mobile-v1');
       }
     }
   }, []);
 
   useEffect(() => {
-    if (step !== STEP.GATE) return undefined;
+    if (step !== STEP.GATE) return;
     if (countdown <= 0) {
-      setCanClick(true);
-      setActiveAt((prev) => prev ?? performance.now());
-      return undefined;
+      const openTimer = setTimeout(() => {
+        setCanClick(true);
+        setActiveAt((prev) => prev ?? performance.now());
+      }, OPEN_ACTIVATION_DELAY_MS);
+      return () => clearTimeout(openTimer);
     }
     const timer = setTimeout(() => setCountdown((prev) => prev - 1), 1000);
     return () => clearTimeout(timer);
   }, [step, countdown]);
 
   useEffect(() => {
-    if (step !== STEP.QUEUE || !queueNumber) return undefined;
-    if (!queueCanProceed(queueNumber)) return undefined;
+    if (step !== STEP.QUEUE || !queueNumber) return;
+    if (!queueCanProceed(queueNumber)) return;
     const timer = setTimeout(() => setStep(STEP.CAPTCHA), 1400);
     return () => clearTimeout(timer);
   }, [step, queueNumber]);
 
   useEffect(() => {
-    if (step !== STEP.CAPTCHA) return undefined;
+    if (step !== STEP.CAPTCHA) return;
     const normalized = captchaInput.trim().toUpperCase();
-
     if (!normalized) {
       setCaptchaError('');
-      return undefined;
+      return;
     }
-
     if (normalized.length >= captcha.length && normalized !== captcha) {
       setCaptchaError('문자가 일치하지 않습니다. 다시 입력해주세요.');
-      return undefined;
+      return;
     }
-
     setCaptchaError('');
-
     if (normalized === captcha) {
       setCaptchaSuccess(true);
       const timer = setTimeout(() => {
         setSeatStartedAt(performance.now());
         setStep(STEP.SEAT);
+        setTimeout(() => window.scrollTo({ top: 0, behavior: 'smooth' }), 0);
       }, 650);
       return () => clearTimeout(timer);
     }
-    return undefined;
   }, [captchaInput, captcha, step]);
 
   const startPractice = () => {
@@ -825,7 +839,7 @@ export default function App() {
     setReactionTime(null);
     setClickCount(0);
     setQueueNumber(null);
-    setCaptcha(makeCaptcha(Math.random() > 0.5 ? 5 : 6));
+    setCaptcha(makeCaptcha(Math.random() > 0.5 ? 7 : 8));
     setCaptchaInput('');
     setCaptchaError('');
     setCaptchaSuccess(false);
@@ -835,6 +849,7 @@ export default function App() {
     setLeeSunCount(0);
     setSeatStartedAt(null);
     setSeatSelectionTime(null);
+    setTimeout(() => window.scrollTo({ top: 0, behavior: 'smooth' }), 0);
   };
 
   const handleBookClick = () => {
@@ -846,7 +861,8 @@ export default function App() {
     setStep(STEP.QUEUE);
   };
 
-  const finishPractice = () => {
+  const finishPractice = (directSelectedSeat = null) => {
+    const finalSelectedSeat = directSelectedSeat || selectedSeat;
     const finalSeatTime = seatStartedAt ? performance.now() - seatStartedAt : null;
     setSeatSelectionTime(finalSeatTime);
 
@@ -854,7 +870,7 @@ export default function App() {
       bestReaction: reactionTime,
       queueNumber,
       selectedSection: activeSection?.label,
-      selectedSeat: selectedSeat?.label,
+      selectedSeat: finalSelectedSeat?.label,
       leeSunCount,
       seatSelectionTime: finalSeatTime,
       savedAt: new Date().toISOString(),
@@ -862,10 +878,10 @@ export default function App() {
 
     if (!bestRecord || reactionTime < bestRecord.bestReaction) {
       setBestRecord(nextRecord);
-      localStorage.setItem('kspo-ticket-practice-best-v1', JSON.stringify(nextRecord));
+      localStorage.setItem('kspo-ticket-practice-best-mobile-v1', JSON.stringify(nextRecord));
     }
-
     setStep(STEP.RESULT);
+    setTimeout(() => window.scrollTo({ top: 0, behavior: 'smooth' }), 0);
   };
 
   return (
